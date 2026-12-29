@@ -195,8 +195,11 @@ class StatsMiddleware(BaseMiddleware):
         user = event.from_user
         if user is not None:
             is_new = storage.track_message(user.id, user.full_name, user.username)
-            if is_new and not is_admin(user.id):
+            if is_new and not is_admin(user.id) and storage.is_bot_enabled():
                 await notify_admin_new_user(event.bot, user)
+            if not is_admin(user.id) and not storage.is_bot_enabled():
+                # BOT off — әкімшіден басқа ешкімге жауап берілмейді
+                return
         return await handler(event, data)
 
 
@@ -222,6 +225,9 @@ def admin_menu():
     kb.button(text="👥 Адамдар тізімі", callback_data="admin:users")
     kb.button(text="📢 Барлығына хабарлама жіберу", callback_data="admin:broadcast")
     kb.button(text="✉️ Бір адамға хабарлама", callback_data="admin:dm")
+    kb.button(text="🟢 BOT on", callback_data="admin:bot_on")
+    kb.button(text="🔴 BOT off", callback_data="admin:bot_off")
+    kb.button(text="📝 Жауап журналы", callback_data="admin:log")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -493,6 +499,32 @@ async def on_admin(callback: CallbackQuery) -> None:
             "Сол адамның ID-ін жазып жібер.\n"
             "Тоқтату үшін /cancel жіберіңіз."
         )
+    elif action == "bot_on":
+        storage.set_bot_enabled(True)
+        await callback.message.answer(
+            "🟢 <b>BOT on</b> — бот қайтадан жауап бере бастады."
+        )
+    elif action == "bot_off":
+        storage.set_bot_enabled(False)
+        await callback.message.answer(
+            "🔴 <b>BOT off</b> — бот уақытша жауап бермейді.\n"
+            "Қайта қосу үшін админ панельден «🟢 BOT on» бас."
+        )
+    elif action == "log":
+        entries = storage.get_log()
+        if not entries:
+            await callback.message.answer("📝 Жауап журналы әзірге бос.")
+        else:
+            lines = ["📝 <b>Жауап журналы</b> (соңғы 15)\n"]
+            for entry in entries:
+                lines.append(
+                    f"🕒 {entry['time']} · <b>{html.escape(entry['name'])}</b> "
+                    f"(<code>{entry['user_id']}</code>)\n"
+                    f"❓ {html.escape(entry['question'])}\n"
+                    f"💬 {html.escape(entry['answer'])}"
+                )
+            for chunk in split_message("\n\n".join(lines), 4000):
+                await callback.message.answer(chunk)
 
 
 def is_repeated_message(user_id: int, text: str) -> bool:
@@ -595,6 +627,13 @@ async def ai_answer(message: Message) -> None:
             f"<code>{html.escape(str(exc)[:200])}</code>"
         )
         return
+
+    storage.add_log_entry(
+        message.from_user.id,
+        message.from_user.full_name,
+        message.text,
+        answer,
+    )
 
     for chunk in split_message(html.escape(answer)):
         await message.answer(chunk)

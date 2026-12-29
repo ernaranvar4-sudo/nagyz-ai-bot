@@ -19,7 +19,7 @@ def today() -> str:
 
 
 def _empty() -> dict:
-    return {"users": {}, "daily_messages": {}}
+    return {"users": {}, "daily_messages": {}, "bot_enabled": True, "log": []}
 
 
 def _load() -> dict:
@@ -34,6 +34,8 @@ def _load() -> dict:
         return _empty()
     data.setdefault("users", {})
     data.setdefault("daily_messages", {})
+    data.setdefault("bot_enabled", True)
+    data.setdefault("log", [])
     return data
 
 
@@ -128,3 +130,41 @@ def get_users() -> list[dict]:
 
 def get_user_ids() -> list[int]:
     return [user["id"] for user in get_users()]
+
+
+def is_bot_enabled() -> bool:
+    """BOT on/off күйін қайтарады (әдепкі — қосулы)."""
+    with _lock:
+        data = _load()
+    return bool(data.get("bot_enabled", True))
+
+
+def set_bot_enabled(enabled: bool) -> None:
+    with _lock:
+        data = _load()
+        data["bot_enabled"] = enabled
+        _save(data)
+
+
+def add_log_entry(user_id: int, name: str, question: str, answer: str) -> None:
+    """Соңғы сұрақ-жауаптарды журналға жазады."""
+    with _lock:
+        data = _load()
+        log = data.setdefault("log", [])
+        log.append(
+            {
+                "time": datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M"),
+                "user_id": user_id,
+                "name": name,
+                "question": question[:200],
+                "answer": answer[:300],
+            }
+        )
+        data["log"] = log[-30:]
+        _save(data)
+
+
+def get_log() -> list[dict]:
+    with _lock:
+        data = _load()
+    return list(data.get("log", []))[-15:]
