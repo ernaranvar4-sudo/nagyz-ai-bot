@@ -2,9 +2,16 @@ name: Nagyz AI Bot
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "main.py"
+      - "storage.py"
+      - "requirements.txt"
+      - ".github/workflows/bot.yml"
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: nagyz-ai-bot
@@ -25,8 +32,7 @@ jobs:
       - name: Install Python packages
         run: pip install -q -r requirements.txt
 
-      # One bot instance only: Telegram allows just one server to poll a token.
-      # Stop the Railway deployment before starting this by hand.
+      # Telegram allows one bot instance: no other server may poll this token.
       - name: Run the bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -34,3 +40,28 @@ jobs:
           GROQ_MODEL: openai/gpt-oss-120b
           GROQ_FALLBACK_MODEL: openai/gpt-oss-20b
         run: timeout 19800 python bot.py || true
+
+      # The run lasts 330 minutes, then it starts the next one itself, so the bot
+      # stays on without relying on GitHub's schedule. The built-in token is enough.
+      - name: Keep the bot running
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "no token"
+            exit 0
+          fi
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/bot.yml"
+          auth="Authorization: Bearer ${GH_TOKEN}"
+          queued=$(curl -s -H "$auth" -H "Accept: application/vnd.github+json" \
+            "${api}/runs?status=queued&per_page=1" \
+            | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('workflow_runs', [])))")
+          echo "queued runs: ${queued}"
+          if [ "$queued" != "0" ]; then
+            echo "a run is already queued, not starting another one"
+            exit 0
+          fi
+          curl -s -X POST -H "$auth" -H "Accept: application/vnd.github+json" \
+            "${api}/dispatches" -d '{"ref":"main"}'
+          echo "next run dispatched"
