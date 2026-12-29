@@ -35,6 +35,12 @@ BTN_ADMIN = "🛠 Админ панель"
 
 ADMIN_ID = 8274822081
 
+OFF_NOTICE = (
+    "🔧 Қазір боттың қателері түзетіліп жатыр.\n"
+    "Сол үшін бот уақытша істемей тұр.\n"
+    "Сәл күте тұрыңыз 😊"
+)
+
 ALMATY_TZ = timezone(timedelta(hours=5))
 
 # Groq API кілті орта айнымалысынан оқылады.
@@ -200,10 +206,17 @@ class StatsMiddleware(BaseMiddleware):
             if is_new and not is_admin(user.id) and enabled:
                 await notify_admin_new_user(event.bot, user)
             if not enabled:
-                # BOT off — ешкімге жауап берілмейді; тек әкімші /admin аша алады
                 text = (event.text or "").strip()
-                if not (is_admin(user.id) and text in ("/admin", BTN_ADMIN)):
-                    return
+                if is_admin(user.id) and text in ("/admin", BTN_ADMIN):
+                    # Админ панель әдеттегідей ашыла береді (BOT on басу үшін)
+                    return await handler(event, data)
+                # BOT off — бәріне дайын ескерту мәтіні жіберіледі
+                try:
+                    sent = await event.answer(OFF_NOTICE)
+                    storage.add_message_id(event.chat.id, sent.message_id)
+                except Exception as exc:
+                    logging.warning("Ескерту жіберілмеді: %s", exc)
+                return
         return await handler(event, data)
 
 
@@ -371,11 +384,25 @@ async def cmd_reset(message: Message) -> None:
     chat_id = message.chat.id
     history.pop(message.from_user.id, None)
     ids = storage.pop_message_ids(chat_id)
-    for message_id in dict.fromkeys(ids):
-        try:
-            await message.bot.delete_message(chat_id, message_id)
-        except Exception:
-            pass
+    if message.message_id not in ids:
+        ids.append(message.message_id)
+    unique_ids = list(dict.fromkeys(ids))
+
+    bulk_delete = getattr(message.bot, "delete_messages", None)
+    for start in range(0, len(unique_ids), 100):
+        chunk = unique_ids[start : start + 100]
+        if bulk_delete is not None:
+            try:
+                await bulk_delete(chat_id, chunk)
+                continue
+            except Exception as exc:
+                logging.warning("Топтап өшіру сәтсіз: %s", exc)
+        for message_id in chunk:
+            try:
+                await message.bot.delete_message(chat_id, message_id)
+            except Exception as exc:
+                logging.warning("Хабарлама өшпеді (%s): %s", message_id, exc)
+
     await send_message(message, "🗑 Тарих тазаланды. Жаңадан бастайық 😊")
 
 
