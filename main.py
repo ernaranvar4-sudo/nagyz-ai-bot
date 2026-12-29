@@ -173,13 +173,30 @@ def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_ID
 
 
+async def notify_admin_new_user(bot, user) -> None:
+    """Жаңа адам ботқа бірінші рет жазғанда админге хабарлайды."""
+    username = f"@{user.username}" if user.username else "жоқ"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            "🆕 <b>Жаңа пайдаланушы келді!</b>\n\n"
+            f"👤 Аты: <b>{html.escape(user.full_name)}</b>\n"
+            f"🔗 Нигі: {html.escape(username)}\n"
+            f"🆔 ID: <code>{user.id}</code>",
+        )
+    except Exception as exc:
+        logging.warning("Админге хабарлама жіберілмеді: %s", exc)
+
+
 class StatsMiddleware(BaseMiddleware):
     """Кірген хабарламаларды санап, пайдаланушыны тіркеп отырады."""
 
     async def __call__(self, handler, event: Message, data: dict):
         user = event.from_user
         if user is not None:
-            storage.track_message(user.id, user.full_name, user.username)
+            is_new = storage.track_message(user.id, user.full_name, user.username)
+            if is_new and not is_admin(user.id):
+                await notify_admin_new_user(event.bot, user)
         return await handler(event, data)
 
 
@@ -204,6 +221,7 @@ def admin_menu():
     kb.button(text="📊 Сандар", callback_data="admin:stats")
     kb.button(text="👥 Адамдар тізімі", callback_data="admin:users")
     kb.button(text="📢 Барлығына хабарлама жіберу", callback_data="admin:broadcast")
+    kb.button(text="✉️ Бір адамға хабарлама", callback_data="admin:dm")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -363,6 +381,8 @@ async def on_feature(callback: CallbackQuery) -> None:
 
 
 waiting_broadcast: set[int] = set()
+waiting_dm_id: set[int] = set()
+waiting_dm_text: dict[int, int] = {}
 
 
 def stats_text() -> str:
@@ -429,9 +449,19 @@ async def cmd_admin(message: Message) -> None:
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message) -> None:
-    if message.from_user.id in waiting_broadcast:
-        waiting_broadcast.discard(message.from_user.id)
-        await message.answer("✖️ Хабарлама жіберу тоқтатылды.")
+    user_id = message.from_user.id
+    stopped = False
+    if user_id in waiting_broadcast:
+        waiting_broadcast.discard(user_id)
+        stopped = True
+    if user_id in waiting_dm_id:
+        waiting_dm_id.discard(user_id)
+        stopped = True
+    if user_id in waiting_dm_text:
+        waiting_dm_text.pop(user_id, None)
+        stopped = True
+    if stopped:
+        await message.answer("✖️ Тоқтатылды.")
     else:
         await message.answer("Болдырмайтын әрекет жоқ.")
 
@@ -454,6 +484,13 @@ async def on_admin(callback: CallbackQuery) -> None:
         waiting_broadcast.add(callback.from_user.id)
         await callback.message.answer(
             "📢 Барлығына жіберілетін хабарламаны жазып жіберіңіз.\n"
+            "Тоқтату үшін /cancel жіберіңіз."
+        )
+    elif action == "dm":
+        waiting_dm_id.add(callback.from_user.id)
+        await callback.message.answer(
+            "✉️ Кімге хабарлама жібереміз?\n\n"
+            "Сол адамның ID-ін жазып жібер.\n"
             "Тоқтату үшін /cancel жіберіңіз."
         )
 
@@ -489,9 +526,42 @@ def build_context(message: Message, repeated: bool = False) -> str:
 
 @router.message(F.text)
 async def ai_answer(message: Message) -> None:
-    if message.from_user.id in waiting_broadcast and is_admin(message.from_user.id):
-        waiting_broadcast.discard(message.from_user.id)
+    user_id = message.from_user.id
+
+    if user_id in waiting_broadcast and is_admin(user_id):
+        waiting_broadcast.discard(user_id)
         await send_broadcast(message)
+        return
+
+    if is_admin(user_id) and user_id in waiting_dm_id:
+        try:
+            target_id = int(message.text.strip())
+            if target_id <= 0:
+                raise ValueError
+        except ValueError:
+            await message.answer(
+                "❌ ID сан болуы керек (мысалы, 123456789). Қайта жазып көріңіз немесе /cancel жіберіңіз."
+            )
+            return
+        waiting_dm_id.discard(user_id)
+        waiting_dm_text[user_id] = target_id
+        await message.answer(
+            f"✍️ Енді {target_id} ID-ге жіберілетін хабарламаны жазып жіберіңіз.\n"
+            "Тоқтату үшін /cancel жіберіңіз."
+        )
+        return
+
+    if is_admin(user_id) and user_id in waiting_dm_text:
+        target_id = waiting_dm_text.pop(user_id)
+        try:
+            await message.bot.send_message(target_id, html.escape(message.text))
+            await message.answer(f"✅ Хабарлама жіберілді (ID: <code>{target_id}</code>)")
+        except Exception as exc:
+            logging.warning("Жеке хабарлама жіберілмеді (ID %s): %s", target_id, exc)
+            await message.answer(
+                f"❌ Жіберілмеді (ID: <code>{target_id}</code>).\n"
+                f"Себебі: {html.escape(str(exc)[:150])}"
+            )
         return
 
     if message.text.startswith("/"):

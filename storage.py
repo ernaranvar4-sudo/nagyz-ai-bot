@@ -45,12 +45,13 @@ def _save(data: dict) -> None:
     tmp.replace(DATA_FILE)
 
 
-def track_message(user_id: int, full_name: str, username: str | None = None) -> None:
-    """Пайдаланушыны тіркеп, хабарлама санағыштарын арттырады."""
+def track_message(user_id: int, full_name: str, username: str | None = None) -> bool:
+    """Пайдаланушыны тіркеп, хабарлама санағыштарын арттырады. Жаңа адам болса True қайтарады."""
     with _lock:
         data = _load()
         key = str(user_id)
         user = data["users"].get(key)
+        is_new = user is None
         if user is None:
             user = {
                 "name": full_name,
@@ -70,6 +71,7 @@ def track_message(user_id: int, full_name: str, username: str | None = None) -> 
         daily = data["daily_messages"]
         daily[day] = int(daily.get(day, 0)) + 1
         _save(data)
+        return is_new
 
 
 def get_stats() -> dict:
