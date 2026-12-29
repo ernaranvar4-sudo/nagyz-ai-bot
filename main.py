@@ -691,12 +691,36 @@ async def other(message: Message) -> None:
     await send_message(message, "Мен әзірге тек мәтіндік хабарламаларды түсінемін.")
 
 
+async def start_health_server(port: int) -> None:
+    """PORT берілсе (мысалы, Cloud Run немесе Railway), денсаулық тексеруіне жауап беретін жеңіл HTTP сервер."""
+    from aiohttp import web
+
+    async def health(request):
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_route("*", "/{tail:.*}", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logging.info("Health-сервер %s портында іске қосылды", port)
+
+
 async def main() -> None:
+    port = int(os.getenv("PORT") or 0)
+    if port > 0:
+        await start_health_server(port)
+
     token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
-        raise SystemExit(
-            "BOT_TOKEN табылмады. .env файлына жазыңыз немесе орта айнымалысы ретінде қосыңыз."
+        logging.warning(
+            "BOT_TOKEN табылмады — бот іске қосылмайды, тек health-сервер жұмыс істеп тұр."
         )
+        if port > 0:
+            await asyncio.Event().wait()
+        return
 
     bot = Bot(
         token=token,
