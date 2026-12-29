@@ -194,12 +194,16 @@ class StatsMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Message, data: dict):
         user = event.from_user
         if user is not None:
+            storage.add_message_id(event.chat.id, event.message_id)
             is_new = storage.track_message(user.id, user.full_name, user.username)
-            if is_new and not is_admin(user.id) and storage.is_bot_enabled():
+            enabled = storage.is_bot_enabled()
+            if is_new and not is_admin(user.id) and enabled:
                 await notify_admin_new_user(event.bot, user)
-            if not is_admin(user.id) and not storage.is_bot_enabled():
-                # BOT off — әкімшіден басқа ешкімге жауап берілмейді
-                return
+            if not enabled:
+                # BOT off — ешкімге жауап берілмейді; тек әкімші /admin аша алады
+                text = (event.text or "").strip()
+                if not (is_admin(user.id) and text in ("/admin", BTN_ADMIN)):
+                    return
         return await handler(event, data)
 
 
@@ -242,6 +246,13 @@ def features_menu():
 
 def split_message(text: str, size: int = 4000) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+async def send_message(message: Message, text: str, **kwargs) -> Message:
+    """Хабарлама жіберіп, оның message_id-ін сақтайды (тарихты тазалағанда өшіру үшін)."""
+    sent = await message.answer(text, **kwargs)
+    storage.add_message_id(message.chat.id, sent.message_id)
+    return sent
 
 
 async def ask_model(user_id: int, text: str, model: str, context: str) -> str:
@@ -314,7 +325,7 @@ async def ask_ai(user_id: int, text: str, context: str) -> str:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    await message.answer(
+    await send_message(message, 
         f"Сәлем, <b>{html.escape(message.from_user.full_name)}</b>! 👋\n\n"
         "Мен — жасанды интеллект көмекшісімін. Маған кез келген сұрақ қойыңыз, "
         "жауап беруге тырысамын.\n\n"
@@ -326,7 +337,7 @@ async def cmd_start(message: Message) -> None:
 @router.message(Command("help"))
 @router.message(F.text == BTN_HELP)
 async def cmd_help(message: Message) -> None:
-    await message.answer(
+    await send_message(message, 
         "Қолжетімді командалар:\n"
         "/start — ботты іске қосу\n"
         "/reset — әңгіме тарихын тазарту\n"
@@ -342,7 +353,7 @@ async def cmd_help(message: Message) -> None:
 @router.message(Command("id"))
 @router.message(F.text == BTN_ID)
 async def send_id(message: Message) -> None:
-    await message.answer(
+    await send_message(message, 
         f"Сіздің Telegram ID-іңіз: <code>{message.from_user.id}</code>\n"
         f"Чат ID-і: <code>{message.chat.id}</code>"
     )
@@ -351,19 +362,26 @@ async def send_id(message: Message) -> None:
 @router.message(Command("menu"))
 @router.message(F.text == BTN_FEATURES)
 async def show_features(message: Message) -> None:
-    await message.answer("Мүмкіндіктер мәзірі:", reply_markup=features_menu())
+    await send_message(message, "Мүмкіндіктер мәзірі:", reply_markup=features_menu())
 
 
 @router.message(Command("reset"))
 @router.message(F.text == BTN_RESET)
 async def cmd_reset(message: Message) -> None:
+    chat_id = message.chat.id
     history.pop(message.from_user.id, None)
-    await message.answer("♻️ Әңгіме тарихы тазартылды. Жаңа сұрақ қоя беріңіз.")
+    ids = storage.pop_message_ids(chat_id)
+    for message_id in dict.fromkeys(ids):
+        try:
+            await message.bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+    await send_message(message, "🗑 Тарих тазаланды. Жаңадан бастайық 😊")
 
 
 @router.message(F.text == BTN_ABOUT)
 async def show_about(message: Message) -> None:
-    await message.answer(
+    await send_message(message, 
         "🤖 <b>Nagýz AI</b>\n\n"
         "Telegram арқылы сөйлесетін жасанды интеллект көмекшісі.\n"
         "Кез келген сұраққа жауап береді, соңғы хабарламаларды есте сақтайды.\n"
@@ -383,7 +401,7 @@ async def on_feature(callback: CallbackQuery) -> None:
     else:
         answer = "Белгісіз мүмкіндік."
     await callback.answer()
-    await callback.message.answer(answer)
+    await send_message(callback.message, answer)
 
 
 waiting_broadcast: set[int] = set()
@@ -428,13 +446,14 @@ async def send_broadcast(message: Message) -> None:
     await message.bot.send_chat_action(message.chat.id, "typing")
     for user_id in user_ids:
         try:
-            await message.bot.send_message(user_id, text)
+            delivered = await message.bot.send_message(user_id, text)
+            storage.add_message_id(user_id, delivered.message_id)
             sent += 1
         except Exception as exc:
             failed += 1
             logging.warning("Хабарлама жіберілмеді (ID %s): %s", user_id, exc)
         await asyncio.sleep(0.05)
-    await message.answer(
+    await send_message(message, 
         "📢 <b>Хабарлама жіберілді</b>\n\n"
         f"✅ Жеткізілді: <b>{sent}</b>\n"
         f"❌ Жетпеді: <b>{failed}</b>"
@@ -445,9 +464,9 @@ async def send_broadcast(message: Message) -> None:
 @router.message(F.text == BTN_ADMIN)
 async def cmd_admin(message: Message) -> None:
     if not is_admin(message.from_user.id):
-        await message.answer("⛔ Қолжетімсіз")
+        await send_message(message, "⛔ Қолжетімсіз")
         return
-    await message.answer(
+    await send_message(message, 
         "🛠 <b>Админ панель</b>\n\nБөлімді таңдаңыз:",
         reply_markup=admin_menu(),
     )
@@ -467,9 +486,9 @@ async def cmd_cancel(message: Message) -> None:
         waiting_dm_text.pop(user_id, None)
         stopped = True
     if stopped:
-        await message.answer("✖️ Тоқтатылды.")
+        await send_message(message, "✖️ Тоқтатылды.")
     else:
-        await message.answer("Болдырмайтын әрекет жоқ.")
+        await send_message(message, "Болдырмайтын әрекет жоқ.")
 
 
 @router.callback_query(F.data.startswith("admin:"))
@@ -482,38 +501,38 @@ async def on_admin(callback: CallbackQuery) -> None:
     await callback.answer()
 
     if action == "stats":
-        await callback.message.answer(stats_text())
+        await send_message(callback.message, stats_text())
     elif action == "users":
         for chunk in split_message(users_text(), 4000):
-            await callback.message.answer(chunk)
+            await send_message(callback.message, chunk)
     elif action == "broadcast":
         waiting_broadcast.add(callback.from_user.id)
-        await callback.message.answer(
+        await send_message(callback.message, 
             "📢 Барлығына жіберілетін хабарламаны жазып жіберіңіз.\n"
             "Тоқтату үшін /cancel жіберіңіз."
         )
     elif action == "dm":
         waiting_dm_id.add(callback.from_user.id)
-        await callback.message.answer(
+        await send_message(callback.message, 
             "✉️ Кімге хабарлама жібереміз?\n\n"
             "Сол адамның ID-ін жазып жібер.\n"
             "Тоқтату үшін /cancel жіберіңіз."
         )
     elif action == "bot_on":
         storage.set_bot_enabled(True)
-        await callback.message.answer(
+        await send_message(callback.message, 
             "🟢 <b>BOT on</b> — бот қайтадан жауап бере бастады."
         )
     elif action == "bot_off":
         storage.set_bot_enabled(False)
-        await callback.message.answer(
+        await send_message(callback.message, 
             "🔴 <b>BOT off</b> — бот уақытша жауап бермейді.\n"
             "Қайта қосу үшін админ панельден «🟢 BOT on» бас."
         )
     elif action == "log":
         entries = storage.get_log()
         if not entries:
-            await callback.message.answer("📝 Жауап журналы әзірге бос.")
+            await send_message(callback.message, "📝 Жауап журналы әзірге бос.")
         else:
             lines = ["📝 <b>Жауап журналы</b> (соңғы 15)\n"]
             for entry in entries:
@@ -524,7 +543,7 @@ async def on_admin(callback: CallbackQuery) -> None:
                     f"💬 {html.escape(entry['answer'])}"
                 )
             for chunk in split_message("\n\n".join(lines), 4000):
-                await callback.message.answer(chunk)
+                await send_message(callback.message, chunk)
 
 
 def is_repeated_message(user_id: int, text: str) -> bool:
@@ -571,13 +590,13 @@ async def ai_answer(message: Message) -> None:
             if target_id <= 0:
                 raise ValueError
         except ValueError:
-            await message.answer(
+            await send_message(message, 
                 "❌ ID сан болуы керек (мысалы, 123456789). Қайта жазып көріңіз немесе /cancel жіберіңіз."
             )
             return
         waiting_dm_id.discard(user_id)
         waiting_dm_text[user_id] = target_id
-        await message.answer(
+        await send_message(message, 
             f"✍️ Енді {target_id} ID-ге жіберілетін хабарламаны жазып жіберіңіз.\n"
             "Тоқтату үшін /cancel жіберіңіз."
         )
@@ -586,22 +605,23 @@ async def ai_answer(message: Message) -> None:
     if is_admin(user_id) and user_id in waiting_dm_text:
         target_id = waiting_dm_text.pop(user_id)
         try:
-            await message.bot.send_message(target_id, html.escape(message.text))
-            await message.answer(f"✅ Хабарлама жіберілді (ID: <code>{target_id}</code>)")
+            delivered = await message.bot.send_message(target_id, html.escape(message.text))
+            storage.add_message_id(target_id, delivered.message_id)
+            await send_message(message, f"✅ Хабарлама жіберілді (ID: <code>{target_id}</code>)")
         except Exception as exc:
             logging.warning("Жеке хабарлама жіберілмеді (ID %s): %s", target_id, exc)
-            await message.answer(
+            await send_message(message, 
                 f"❌ Жіберілмеді (ID: <code>{target_id}</code>).\n"
                 f"Себебі: {html.escape(str(exc)[:150])}"
             )
         return
 
     if message.text.startswith("/"):
-        await message.answer("Ондай команда жоқ. /help ашып көріңіз.")
+        await send_message(message, "Ондай команда жоқ. /help ашып көріңіз.")
         return
 
     if not GROQ_API_KEY:
-        await message.answer(
+        await send_message(message, 
             "⚠️ GROQ_API_KEY орнатылмаған.\n"
             "Кілтті https://console.groq.com/keys сайтынан алып, "
             "орта айнымалысына қосыңыз."
@@ -622,7 +642,7 @@ async def ai_answer(message: Message) -> None:
         )
     except Exception as exc:
         logging.exception("Groq қатесі: %s", exc)
-        await message.answer(
+        await send_message(message, 
             "😔 Жауап ала алмадым. Сәл кейінірек қайталап көріңіз.\n"
             f"<code>{html.escape(str(exc)[:200])}</code>"
         )
@@ -636,12 +656,12 @@ async def ai_answer(message: Message) -> None:
     )
 
     for chunk in split_message(html.escape(answer)):
-        await message.answer(chunk)
+        await send_message(message, chunk)
 
 
 @router.message()
 async def other(message: Message) -> None:
-    await message.answer("Мен әзірге тек мәтіндік хабарламаларды түсінемін.")
+    await send_message(message, "Мен әзірге тек мәтіндік хабарламаларды түсінемін.")
 
 
 async def main() -> None:

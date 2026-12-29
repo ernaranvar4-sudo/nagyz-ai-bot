@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ALMATY_TZ = timezone(timedelta(hours=5))
-DATA_DIR = Path("data")
+
+# Railway-де тұрақты диск /data-ға жалғанса, деректер сонда сақталады.
+# Диск болмаса, бұрынғыдай "data" қалтасы қолданылады.
+_VOLUME_DIR = Path("/data")
+DATA_DIR = _VOLUME_DIR if _VOLUME_DIR.is_dir() else Path("data")
 DATA_FILE = DATA_DIR / "stats.json"
 
 _lock = threading.Lock()
@@ -19,7 +23,13 @@ def today() -> str:
 
 
 def _empty() -> dict:
-    return {"users": {}, "daily_messages": {}, "bot_enabled": True, "log": []}
+    return {
+        "users": {},
+        "daily_messages": {},
+        "bot_enabled": True,
+        "log": [],
+        "message_ids": {},
+    }
 
 
 def _load() -> dict:
@@ -36,6 +46,7 @@ def _load() -> dict:
     data.setdefault("daily_messages", {})
     data.setdefault("bot_enabled", True)
     data.setdefault("log", [])
+    data.setdefault("message_ids", {})
     return data
 
 
@@ -168,3 +179,23 @@ def get_log() -> list[dict]:
     with _lock:
         data = _load()
     return list(data.get("log", []))[-15:]
+
+
+def add_message_id(chat_id: int, message_id: int) -> None:
+    """Чаттағы хабарлама нөмірін сақтайды (кейін тарихты тазалағанда өшіру үшін)."""
+    with _lock:
+        data = _load()
+        all_ids = data.setdefault("message_ids", {})
+        ids = all_ids.get(str(chat_id), [])
+        ids.append(message_id)
+        all_ids[str(chat_id)] = ids[-500:]
+        _save(data)
+
+
+def pop_message_ids(chat_id: int) -> list[int]:
+    """Чаттың сақталған хабарлама нөмірлерін қайтарып, тізімнен алып тастайды."""
+    with _lock:
+        data = _load()
+        ids = data.setdefault("message_ids", {}).pop(str(chat_id), [])
+        _save(data)
+        return list(ids)
