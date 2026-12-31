@@ -199,3 +199,9 @@ def pop_message_ids(chat_id: int) -> list[int]:
         ids = data.setdefault("message_ids", {}).pop(str(chat_id), [])
         _save(data)
         return list(ids)
+
+
+def count_message_ids(chat_id: int) -> int:
+    with _lock:
+        data = _load()
+    return len(data.get("message_ids", {}).get(str(chat_id), []))

@@ -41,6 +41,8 @@ OFF_NOTICE = (
     "Сәл күте тұрыңыз 😊"
 )
 
+BOT_VERSION = "2026-12-30-reset2"
+
 ALMATY_TZ = timezone(timedelta(hours=5))
 
 # Groq API кілті орта айнымалысынан оқылады.
@@ -190,7 +192,7 @@ async def notify_admin_new_user(bot, user) -> None:
             f"🔗 Нигі: {html.escape(username)}\n"
             f"🆔 ID: <code>{user.id}</code>",
         )
-        storage.add_message_id(ADMIN_ID, sent.message_id)
+        remember_id(ADMIN_ID, sent.message_id)
     except Exception as exc:
         logging.warning("Админге хабарлама жіберілмеді: %s", exc)
 
@@ -201,7 +203,7 @@ class StatsMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Message, data: dict):
         user = event.from_user
         if user is not None:
-            storage.add_message_id(event.chat.id, event.message_id)
+            remember_id(event.chat.id, event.message_id)
             is_new = storage.track_message(user.id, user.full_name, user.username)
             enabled = storage.is_bot_enabled()
             if is_new and not is_admin(user.id) and enabled:
@@ -214,7 +216,7 @@ class StatsMiddleware(BaseMiddleware):
                 # BOT off — бәріне дайын ескерту мәтіні жіберіледі
                 try:
                     sent = await event.answer(OFF_NOTICE)
-                    storage.add_message_id(event.chat.id, sent.message_id)
+                    remember_id(event.chat.id, sent.message_id)
                 except Exception as exc:
                     logging.warning("Ескерту жіберілмеді: %s", exc)
                 return
@@ -262,10 +264,24 @@ def split_message(text: str, size: int = 4000) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)]
 
 
+live_ids: dict[int, list[int]] = {}
+
+
+def remember_id(chat_id: int, message_id: int) -> None:
+    """Хабарлама нөмірін жадқа да, файлға да жазады."""
+    ids = live_ids.setdefault(chat_id, [])
+    ids.append(message_id)
+    live_ids[chat_id] = ids[-500:]
+    try:
+        storage.add_message_id(chat_id, message_id)
+    except Exception as exc:
+        logging.warning("message_id сақталмады: %s", exc)
+
+
 async def send_message(message: Message, text: str, **kwargs) -> Message:
     """Хабарлама жіберіп, оның message_id-ін сақтайды (тарихты тазалағанда өшіру үшін)."""
     sent = await message.answer(text, **kwargs)
-    storage.add_message_id(message.chat.id, sent.message_id)
+    remember_id(message.chat.id, sent.message_id)
     return sent
 
 
@@ -379,30 +395,47 @@ async def show_features(message: Message) -> None:
     await send_message(message, "Мүмкіндіктер мәзірі:", reply_markup=features_menu())
 
 
+@router.message(Command("diag"))
+async def cmd_diag(message: Message) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    stats = storage.get_stats()
+    await send_message(
+        message,
+        "🧪 <b>Диагностика</b>\n\n"
+        f"Дерек файлы: <code>{storage.DATA_FILE}</code>\n"
+        f"Бот күйі: <b>{'ON' if storage.is_bot_enabled() else 'OFF'}</b>\n"
+        f"Пайдаланушы: <b>{stats['total_users']}</b>\n"
+        f"Хабарлама: <b>{stats['total_messages']}</b>\n"
+        f"Сақталған ID (файл): <b>{storage.count_message_ids(message.chat.id)}</b>\n"
+        f"Сақталған ID (жад): <b>{len(live_ids.get(message.chat.id, []))}</b>\n"
+        f"Нұсқа: <code>{BOT_VERSION}</code>",
+    )
+
+
 @router.message(Command("reset"))
 @router.message(F.text == BTN_RESET)
 async def cmd_reset(message: Message) -> None:
     chat_id = message.chat.id
     history.pop(message.from_user.id, None)
-    ids = storage.pop_message_ids(chat_id)
-    if message.message_id not in ids:
-        ids.append(message.message_id)
+    ids = storage.pop_message_ids(chat_id) + live_ids.pop(chat_id, [])
+    ids.append(message.message_id)
     unique_ids = list(dict.fromkeys(ids))
 
     bulk_delete = getattr(message.bot, "delete_messages", None)
-    for start in range(0, len(unique_ids), 100):
-        chunk = unique_ids[start : start + 100]
-        if bulk_delete is not None:
+    if bulk_delete is not None:
+        for start in range(0, len(unique_ids), 100):
+            chunk = unique_ids[start : start + 100]
             try:
                 await bulk_delete(chat_id, chunk)
-                continue
             except Exception as exc:
                 logging.warning("Топтап өшіру сәтсіз: %s", exc)
-        for message_id in chunk:
-            try:
-                await message.bot.delete_message(chat_id, message_id)
-            except Exception as exc:
-                logging.warning("Хабарлама өшпеді (%s): %s", message_id, exc)
+
+    for message_id in unique_ids:
+        try:
+            await message.bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
 
     await send_message(message, "🗑 Тарих тазаланды. Жаңадан бастайық 😊")
 
@@ -475,7 +508,7 @@ async def send_broadcast(message: Message) -> None:
     for user_id in user_ids:
         try:
             delivered = await message.bot.send_message(user_id, text)
-            storage.add_message_id(user_id, delivered.message_id)
+            remember_id(user_id, delivered.message_id)
             sent += 1
         except Exception as exc:
             failed += 1
@@ -634,7 +667,7 @@ async def ai_answer(message: Message) -> None:
         target_id = waiting_dm_text.pop(user_id)
         try:
             delivered = await message.bot.send_message(target_id, html.escape(message.text))
-            storage.add_message_id(target_id, delivered.message_id)
+            remember_id(target_id, delivered.message_id)
             await send_message(message, f"✅ Хабарлама жіберілді (ID: <code>{target_id}</code>)")
         except Exception as exc:
             logging.warning("Жеке хабарлама жіберілмеді (ID %s): %s", target_id, exc)
